@@ -1,0 +1,8 @@
+node_modules/
+static/sod-ui/node_modules/
+static/sod-ui/dist/
+.idea/
+/.forge/
+.env
+*.log
+.DS_Store

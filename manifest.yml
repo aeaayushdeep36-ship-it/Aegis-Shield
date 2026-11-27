@@ -1,0 +1,190 @@
+modules:
+  jira:issuePanel:
+    - key: aegis-issue-panel
+      title: Aegis Shield Compliance
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+      resource: sod-ui-resource
+      resolver:
+        function: ui-resolver
+      viewportSize: large
+
+  jira:issueContext:
+    - key: aegis-issue-context
+      title: Aegis Shield Compliance
+      label: Aegis Shield Compliance
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+      resource: sod-ui-resource
+      resolver:
+        function: ui-resolver
+
+  jira:globalPage:
+    - key: aegis-global-vault
+      title: Aegis Audit Vault
+      resource: sod-ui-resource
+      resolver:
+        function: ui-resolver
+
+  jira:workflowValidator:
+    - key: aegis-sod-validator
+      name: Aegis Shield SoD & Tamper Validator
+      description: Validates cross-product Segregation of Duties clearance and tamper seal integrity before transition.
+      function: workflow-validator
+      projectTypes:
+        - company-managed
+        - team-managed
+
+  trigger:
+    - key: aegis-tamper-watcher
+      function: tamper-watcher
+      events:
+        - avi:jira:updated:issue
+        - avi:confluence:updated:page
+
+  rovo:agent:
+    - key: aegis-compliance-officer
+      name: Aegis Compliance Officer
+      description: Autonomous compliance agent enforcing Segregation of Duties and cryptographic tamper seals across Jira and Confluence.
+      prompt: resource:agent-prompts;sod-agent-prompt.md
+      conversationStarters:
+        - Verify SoD clearance for this issue
+        - Check cryptographic seal integrity
+        - Find clean approvers for issue
+        - Export compliance audit packet
+      actions:
+        - verify-clearance
+        - detect-tamper-drift
+        - find-clean-approvers
+        - export-audit-packet
+      skills:
+        - sod-auditor-skill
+
+  rovo:skill:
+    - key: sod-auditor-skill
+      source:
+        dir: skills/sod-auditor
+      dependencies:
+        tools:
+          - verify-clearance
+          - detect-tamper-drift
+          - find-clean-approvers
+          - export-audit-packet
+
+  rovo:mcp:
+    - key: aegis-mcp-server
+      name: Aegis Shield MCP Server
+      tools:
+        - verify-clearance
+        - detect-tamper-drift
+        - find-clean-approvers
+        - export-audit-packet
+
+  action:
+    - key: verify-clearance
+      name: Verify Clearance
+      description: Checks whether proposed approver has segregation of duties conflict with Jira and Confluence contributors.
+      actionVerb: GET
+      function: action-clearance
+      inputs:
+        issueKey:
+          title: Issue Key
+          description: The Jira issue key to verify
+          type: string
+          required: true
+        approverAccountId:
+          title: Approver Account ID
+          description: The Atlassian account ID of the proposed approver
+          type: string
+          required: false
+
+    - key: detect-tamper-drift
+      name: Detect Tamper Drift
+      description: Detects any cryptographic tamper drift between current Jira/Confluence state and approved snapshot hash.
+      actionVerb: GET
+      function: action-drift
+      inputs:
+        issueKey:
+          title: Issue Key
+          description: The Jira issue key to inspect
+          type: string
+          required: true
+
+    - key: find-clean-approvers
+      name: Find Clean Approvers
+      description: Identifies eligible project approvers who have zero contributor conflict across Jira and Confluence.
+      actionVerb: GET
+      function: action-clean
+      inputs:
+        issueKey:
+          title: Issue Key
+          description: The Jira issue key
+          type: string
+          required: true
+
+    - key: export-audit-packet
+      name: Export Audit Packet
+      description: Exports a cryptographically signed compliance audit packet with hashes, contributor matrix, and seal records.
+      actionVerb: CREATE
+      function: action-export
+      inputs:
+        issueKey:
+          title: Issue Key
+          description: The Jira issue key
+          type: string
+          required: true
+        spaceId:
+          title: Confluence Space ID
+          description: Optional target Confluence space ID
+          type: string
+          required: false
+
+  function:
+    - key: ui-resolver
+      handler: index.uiResolverHandler
+    - key: workflow-validator
+      handler: index.workflowValidatorHandler
+    - key: tamper-watcher
+      handler: index.tamperWatcherHandler
+    - key: action-clearance
+      handler: index.verifyClearanceAction
+    - key: action-drift
+      handler: index.detectTamperDriftAction
+    - key: action-clean
+      handler: index.findCleanApproversAction
+    - key: action-export
+      handler: index.exportAuditPacketAction
+
+resources:
+  - key: sod-ui-resource
+    path: static/sod-ui/dist
+  - key: agent-prompts
+    path: prompts
+
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - read:jira-user
+    - read:confluence-content.all
+    - read:confluence-content.summary
+    - read:confluence-space.summary
+    - read:page:confluence
+    - write:page:confluence
+    - write:confluence-content
+    - storage:app
+    - read:graph:issue:jira
+    - read:graph:page:confluence
+    - read:graph:user:atlassian
+    - read:graph:team:atlassian
+    - read:graph:comment:confluence
+    - read:graph:issue-comment:jira
+    - read:space:confluence
+
+app:
+  runtime:
+    name: nodejs24.x
+  compatibility:
+    jira:
+      required: true
+    confluence:
+      required: false
+  id: ari:cloud:ecosystem::app/2e737949-4e3c-4022-a742-ce3be6897a07
