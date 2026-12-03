@@ -2,6 +2,108 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ==========================================================================
+   Aegis Shield Custom UI — global styles
+   --------------------------------------------------------------------------
+   The Custom UI is rendered in two very different containers:
+
+     1. `jira:issueContext` — a narrow sidebar of roughly 320px.
+     2. `jira:issuePanel` / `jira:globalPage` — wide panels.
+
+   Everything below is therefore written to be safe at 320px first and to
+   scale up gracefully afterwards.
+   ========================================================================== */
+
+@layer base {
+  html,
+  body,
+  #root {
+    max-width: 100%;
+  }
+
+  body {
+    /* A single oversized child must never create a horizontal scrollbar for
+       the whole Jira sidebar. Wide content (hash tables, audit matrices) is
+       handled by its own contained scroll wrapper instead. */
+    overflow-x: hidden;
+  }
+
+  /* Visible focus indicators for every interactive element. The outline is
+     never removed without a replacement: this rule provides the replacement.
+     Tailwind's `focus:outline-none` utility is deliberately not used
+     anywhere in this app. */
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  summary:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid #1d4ed8;
+    outline-offset: 2px;
+    border-radius: 3px;
+  }
+
+  /* Long unbroken strings (SHA-256 digests, Confluence URLs, Atlassian
+     account ids) must wrap instead of forcing the sidebar to scroll. */
+  #root {
+    overflow-wrap: break-word;
+  }
+}
+
+@layer components {
+  /* Screen-reader-only text used for labels and live-region announcements. */
+  .aegis-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border-width: 0;
+  }
+
+  /* Cryptographic digests and long URLs: wrap anywhere so a 64 character
+     hash can never widen the 320px sidebar. */
+  .aegis-hash {
+    font-family: theme('fontFamily.mono');
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    min-width: 0;
+  }
+
+  /* Same wrapping rule for plain text (summaries, conflict descriptions). */
+  .aegis-wrap-anywhere {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    min-width: 0;
+  }
+
+  /* Contained horizontal scroll area for wide tables. The wrapper clips the
+     overflow so the page itself never scrolls sideways. */
+  .aegis-table-scroll {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Wide data tables keep a readable minimum width and scroll inside the
+     wrapper above instead of being crushed in a 320px sidebar. */
+  .aegis-table-scroll > table {
+    min-width: 640px;
+  }
+
+  /* Long button labels wrap instead of overflowing their container. */
+  .aegis-button-label {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
+}
+
 /* Enterprise UI custom scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
@@ -16,4 +118,13 @@
 }
 ::-webkit-scrollbar-thumb:hover {
   background: #94a3b8;
+}
+
+/* Very narrow containers (the Jira issue context sidebar is ~320px) need a
+   little less breathing room than the wide issue panel and global page. */
+@media (max-width: 420px) {
+  .aegis-compact-pad {
+    padding-left: 0.625rem;
+    padding-right: 0.625rem;
+  }
 }

@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { invoke, router } from '@forge/bridge';
+import { invoke } from '@forge/bridge';
 import {
-  Shield,
   ShieldCheck,
   ShieldAlert,
   Lock,
@@ -12,8 +11,18 @@ import {
   Search,
   FlaskConical,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  TriangleAlert
 } from 'lucide-react';
+import StatusBadge from './StatusBadge';
+import { downloadJsonFile } from '../lib/browser';
+import { formatDateTime } from '../lib/format';
+import {
+  isSafeUrl,
+  openAtlassianUrl,
+  openJiraIssue,
+  openConfluencePage
+} from '../lib/urls';
 
 export default function GlobalDashboard({ context }) {
   const [loading, setLoading] = useState(true);
@@ -23,6 +32,7 @@ export default function GlobalDashboard({ context }) {
   const [showSandbox, setShowSandbox] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState(null);
 
   const siteOrigin = (context?.siteUrl && !context.siteUrl.includes('api.atlassian.com'))
     ? context.siteUrl.replace(/\/+$/, '')
@@ -48,23 +58,29 @@ export default function GlobalDashboard({ context }) {
   }, []);
 
   const openIssueUrl = (issueKey, explicitUrl = null) => {
-    if (explicitUrl && !explicitUrl.includes('api.atlassian.com')) {
-      router.open(explicitUrl);
-    } else if (siteOrigin) {
-      router.open(`${siteOrigin}/browse/${issueKey}`);
-    } else {
-      router.navigate(`/browse/${issueKey}`);
+    // URLs are validated before navigation — a resolver-supplied value must
+    // never be handed to the router unchecked.
+    if (explicitUrl && isSafeUrl(explicitUrl)) {
+      openAtlassianUrl(explicitUrl);
+      return;
     }
+    if (siteOrigin) {
+      openAtlassianUrl(`${siteOrigin}/browse/${issueKey}`);
+      return;
+    }
+    openJiraIssue(issueKey);
   };
 
   const openPageUrl = (pageId, explicitUrl = null) => {
-    if (explicitUrl && !explicitUrl.includes('api.atlassian.com') && !explicitUrl.match(/\/pages\/\d+$/)) {
-      router.open(explicitUrl);
-    } else if (siteOrigin) {
-      router.open(`${siteOrigin}/wiki/pages/viewpage.action?pageId=${pageId}`);
-    } else {
-      router.navigate(`/wiki/pages/viewpage.action?pageId=${pageId}`);
+    if (explicitUrl && isSafeUrl(explicitUrl) && !explicitUrl.match(/\/pages\/\d+$/)) {
+      openAtlassianUrl(explicitUrl);
+      return;
     }
+    if (siteOrigin) {
+      openAtlassianUrl(`${siteOrigin}/wiki/pages/viewpage.action?pageId=${pageId}`);
+      return;
+    }
+    openConfluencePage(pageId);
   };
 
   const handleSeedDemo = async () => {
@@ -83,33 +99,32 @@ export default function GlobalDashboard({ context }) {
 
   const handleExportJson = async () => {
     setExporting(true);
+    setExportError(null);
     try {
       const res = await invoke('getSoxLedgerExport', { siteUrl: siteOrigin || null });
-      const payload = res?.success && res?.data ? res.data : {
-        auditLedgerMetadata: {
-          documentTitle: 'Aegis Shield — Sarbanes-Oxley (SOX) Section 404(b) Cryptographic Audit Ledger',
-          auditStandard: 'Public Company Accounting Oversight Board (PCAOB) AS 2201 / SOX Section 404(b) ITGC',
-          exportTimestamp: new Date().toISOString(),
-          tenantOrigin: siteOrigin || 'atlassian.net'
-        },
-        executiveSummary: {
-          totalPopulationAudited: metrics?.sealedCount || 0,
-          verifiedIntactSeals: metrics?.clearedCount || 0,
-          activeTamperAlerts: metrics?.violatedCount || 0,
-          integrityPassRate: `${metrics?.integrityPassRate ?? 100}%`
-        },
-        populationSampleCensus: metrics?.recentSeals || []
-      };
 
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `aegis-sox404-compliance-ledger-${new Date().toISOString().slice(0, 10)}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
+      // A ledger is compliance EVIDENCE. When the backend cannot produce the
+      // real document, the previous implementation fabricated a plausible
+      // substitute — including a 100% integrity pass rate for an empty
+      // population. A hand-made audit document is indistinguishable from a
+      // real one once it leaves the browser, so a failure here must be an
+      // explicit failure, never a substitute file.
+      if (!res?.success || !res?.data) {
+        setExportError(
+          res?.error
+            ? `The audit ledger could not be generated: ${res.error}`
+            : 'The audit ledger could not be generated. No ledger was downloaded.'
+        );
+        return;
+      }
+
+      downloadJsonFile(
+        `aegis-sox404-compliance-ledger-${new Date().toISOString().slice(0, 10)}.json`,
+        JSON.stringify(res.data, null, 2)
+      );
     } catch (err) {
       console.error('Failed to export SOX ledger:', err);
+      setExportError(`The audit ledger could not be generated: ${err?.message || 'unknown error'}. No ledger was downloaded.`);
     } finally {
       setExporting(false);
     }
@@ -126,7 +141,34 @@ export default function GlobalDashboard({ context }) {
 
   const sealedCount = metrics?.sealedCount ?? 0;
   const tamperCount = metrics?.violatedCount ?? 0;
-  const passRate = metrics?.integrityPassRate ?? 100;
+
+  // `integrityPassRate` is null when there is no audited population. A 100%
+  // pass rate over zero samples is a false assurance claim, so the UI shows
+  // "not measurable" instead of defaulting the null away.
+  const passRate = metrics?.integrityPassRate ?? null;
+  const hasPassRate = typeof passRate === 'number' && Number.isFinite(passRate);
+  const populationCapped = metrics?.populationCapped === true;
+  // The register's live, non-demo population. When it is larger than the
+  // figures above, the banner says how many records were not reached
+  // rather than implying the whole register was counted.
+  const registerPopulation = metrics?.registerPopulation ?? null;
+  // Demo records are kept out of the audited population. The count is
+  // disclosed so a reader can see that some seals exist but were excluded,
+  // rather than wondering where they went.
+  const demoExcluded = metrics?.demoExcluded ?? 0;
+  const chainValid = metrics?.chainValid !== false;
+  const chainBrokenAt = metrics?.chainBrokenAt ?? null;
+  const chainReason = metrics?.chainReason ?? null;
+  // A chain that could NOT BE CHECKED is not a broken chain. When a seal
+  // record could not be read because the store failed, showing the
+  // integrity-failure banner would present an outage as evidence that
+  // records were altered.
+  const chainIndeterminate = metrics?.chainIndeterminate === true;
+  // Indexed records that could not be read, and records that were readable
+  // but structurally corrupt. Neither is in the counts below, so the
+  // figures are a lower bound whenever these are non-zero.
+  const unreadableCount = metrics?.unreadableCount ?? 0;
+  const corruptCount = metrics?.corruptCount ?? 0;
   const recentSeals = metrics?.recentSeals || [];
 
   const filteredSeals = recentSeals.filter(s =>
@@ -186,6 +228,121 @@ export default function GlobalDashboard({ context }) {
         </div>
       </div>
 
+      {/* Export failure — an audit document must never be silently replaced
+          by a fabricated substitute. */}
+      {exportError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900 flex items-start gap-2"
+        >
+          <TriangleAlert className="w-4 h-4 shrink-0 mt-px" aria-hidden="true" />
+          <span>{exportError}</span>
+        </div>
+      )}
+
+      {/* Population cap disclosure — the figures above cover only the part
+          of the register this view could enumerate, so they are a lower
+          bound. Two different things can cause it, and the banner names
+          the one that actually happened. */}
+      {populationCapped && (
+        <div
+          role="status"
+          className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex items-start gap-2"
+        >
+          <TriangleAlert className="w-4 h-4 shrink-0 mt-px" aria-hidden="true" />
+          <span>
+            {typeof registerPopulation === 'number' && registerPopulation > sealedCount ? (
+              <>
+                These figures cover {sealedCount} of the {registerPopulation} live, non-demo seal records in the
+                register. The remaining records were not enumerated in this view, so the figures above are a lower
+                bound rather than a complete census.
+              </>
+            ) : (
+              <>
+                The seal register has reached its index limit. These figures cover the indexed population only —
+                seals created earlier than that limit are not included.
+              </>
+            )}
+          </span>
+        </div>
+      )}
+
+      {/* Audit register integrity — a broken hash chain means a seal record
+          was altered or removed after it was written. */}
+      {!chainValid && !chainIndeterminate && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-300 bg-rose-50 px-4 py-3 text-xs text-rose-900 flex items-start gap-2"
+        >
+          <TriangleAlert className="w-4 h-4 shrink-0 mt-px" aria-hidden="true" />
+          <span>
+            <span className="font-semibold">Audit register integrity failure.</span>{' '}
+            The hash chain over the seal register did not verify
+            {chainBrokenAt !== null ? ` (broken at position ${chainBrokenAt})` : ''}.
+            One or more seal records were altered or removed after they were written.
+            {chainReason ? ` Verifier: ${chainReason}.` : ''}
+            The figures below cannot be relied upon until the register is restored.
+          </span>
+        </div>
+      )}
+
+      {/* The register could not be CHECKED — a record could not be read.
+          This is a coverage gap, not an allegation of alteration. It is
+          shown in a different colour and with different words on purpose:
+          an unavailable store is not evidence that records were changed. */}
+      {chainIndeterminate && (
+        <div
+          role="status"
+          className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex items-start gap-2"
+        >
+          <TriangleAlert className="w-4 h-4 shrink-0 mt-px" aria-hidden="true" />
+          <span>
+            <span className="font-semibold">Audit register not verified.</span>{' '}
+            The hash chain over the seal register could not be checked because one or more
+            seal records could not be read from storage. No alteration is alleged, and the
+            integrity of the register is not established.
+            {chainReason ? ` Verifier: ${chainReason}.` : ''}
+            The figures below are incomplete until the register can be read.
+          </span>
+        </div>
+      )}
+
+      {/* Records that could not be read, or that were readable but
+          structurally corrupt. They are not in the figures below, so
+          those figures are a lower bound — say so rather than let a
+          shortfall pass as a complete census. */}
+      {(unreadableCount > 0 || corruptCount > 0) && (
+        <div
+          role="status"
+          className="rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex items-start gap-2"
+        >
+          <TriangleAlert className="w-4 h-4 shrink-0 mt-px" aria-hidden="true" />
+          <span>
+            <span className="font-semibold">Incomplete population.</span>{' '}
+            {unreadableCount > 0 && `${unreadableCount} indexed record${unreadableCount === 1 ? '' : 's'} could not be read from storage.`}
+            {unreadableCount > 0 && corruptCount > 0 && ' '}
+            {corruptCount > 0 && `${corruptCount} indexed record${corruptCount === 1 ? '' : 's'} were readable but structurally corrupt.`}
+            {' '}Neither is included in the figures below, so those figures are a lower bound, not a complete census.
+          </span>
+        </div>
+      )}
+
+      {/* Demo exclusion disclosure — demo seals are visible in the table
+          below but are not counted as assurance. */}
+      {demoExcluded > 0 && (
+        <div
+          role="status"
+          className="rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-3 text-xs text-indigo-900 flex items-start gap-2"
+        >
+          <FlaskConical className="w-4 h-4 shrink-0 mt-px" aria-hidden="true" />
+          <span>
+            <span className="font-semibold">{demoExcluded} sandbox demo seal{demoExcluded === 1 ? '' : 's'} excluded.</span>{' '}
+            Demo content demonstrates that the control functions; it is not a record that a production
+            change was controlled, so it is not counted in the audited population.
+          </span>
+        </div>
+      )}
+
       {/* 4 Formal KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-lg p-4 shadow-sm">
@@ -195,7 +352,7 @@ export default function GlobalDashboard({ context }) {
           </div>
           <div className="text-2xl font-bold text-slate-900 font-mono tracking-tight">{sealedCount}</div>
           <div className="text-[11px] text-slate-400 mt-1">
-            <span className="text-emerald-600 font-medium">RFC 8785 Verified</span> • Active surveillance
+            <span className="text-emerald-600 font-medium">RFC 8785-subset digest</span> • Active surveillance
           </div>
         </div>
 
@@ -204,11 +361,15 @@ export default function GlobalDashboard({ context }) {
             <span className="font-medium">Integrity Pass Rate</span>
             <ShieldCheck className="w-4 h-4 text-emerald-500" />
           </div>
-          <div className="text-2xl font-bold text-slate-900 font-mono tracking-tight">{passRate}%</div>
+          <div className="text-2xl font-bold text-slate-900 font-mono tracking-tight">
+            {hasPassRate ? `${passRate}%` : '—'}
+          </div>
           <div className="text-[11px] text-slate-400 mt-1">
-            <span className={passRate >= 95 ? 'text-emerald-600 font-medium' : 'text-amber-600 font-medium'}>
-              {passRate >= 95 ? 'Audit Grade: A+' : 'Audit Grade: Review'}
-            </span> • Live hash check
+            {hasPassRate ? (
+              <span className="text-emerald-600 font-medium">Live hash check</span>
+            ) : (
+              <span className="text-slate-500 font-medium">Not measurable — no audited population</span>
+            )}
           </div>
         </div>
 
@@ -222,9 +383,11 @@ export default function GlobalDashboard({ context }) {
           </div>
           <div className="text-[11px] text-slate-400 mt-1">
             {tamperCount > 0 ? (
-              <span className="text-rose-600 font-semibold">Immediate Remediation Required</span>
+              <span className="text-rose-600 font-semibold">Immediate remediation required</span>
+            ) : sealedCount > 0 ? (
+              <span className="text-emerald-600 font-medium">No drift detected in the audited population</span>
             ) : (
-              <span className="text-emerald-600 font-medium">All seals intact</span>
+              <span className="text-slate-500 font-medium">No seals under surveillance yet</span>
             )}
           </div>
         </div>
@@ -235,10 +398,13 @@ export default function GlobalDashboard({ context }) {
             <FileCheck className="w-4 h-4 text-indigo-500" />
           </div>
           <div className="text-2xl font-bold text-slate-900 font-mono tracking-tight">
-            {tamperCount === 0 ? 'Enforced' : 'Alert'}
+            {sealedCount > 0 ? 'Active' : 'Standby'}
           </div>
           <div className="text-[11px] text-slate-400 mt-1">
-            <span className="text-slate-600 font-medium">SOX 404 / DORA Art 9</span> • Active
+            <span className="text-slate-600 font-medium">SOX 404 / DORA Art 9</span> •{' '}
+            {sealedCount > 0
+              ? 'Every seal was created through an independent-approver check'
+              : 'Activates on the first seal'}
           </div>
         </div>
       </div>
@@ -309,7 +475,7 @@ export default function GlobalDashboard({ context }) {
               Auditor Release Sampling Matrix
             </h3>
             <p className="text-[11px] text-slate-500">
-              Continuous 100% census population for SOX Section 404 internal audit sign-off
+              Evidence for SOX Section 404 change-control review — not an audit opinion or sign-off
             </p>
           </div>
 
@@ -362,27 +528,16 @@ export default function GlobalDashboard({ context }) {
                       )}
                     </td>
                     <td className="py-2.5 px-4">
-                      {seal.status === 'SEALED' && (
-                        <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                          SEALED & INTACT
-                        </span>
-                      )}
-                      {seal.status === 'TAMPERED' && (
-                        <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
-                          TAMPERED
-                        </span>
-                      )}
-                      {seal.status !== 'SEALED' && seal.status !== 'TAMPERED' && (
-                        <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-600">
-                          {seal.status || 'UNSEALED'}
-                        </span>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1">
+                        <StatusBadge status={seal.status || 'UNSEALED'} />
+                        {seal.isDemo === true && <StatusBadge status="DEMO" />}
+                      </div>
                     </td>
                     <td className="py-2.5 px-4 font-mono text-[11px] text-slate-500">
                       {seal.hashPreview || 'N/A'}
                     </td>
                     <td className="py-2.5 px-4 text-slate-500 whitespace-nowrap">
-                      {seal.sealedAt ? new Date(seal.sealedAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '—'}
+                      {seal.sealedAt ? formatDateTime(seal.sealedAt) : '—'}
                     </td>
                     <td className="py-2.5 px-4 text-xs font-medium text-slate-700">
                       {seal.sealedByName || seal.sealedBy || '—'}
@@ -395,8 +550,15 @@ export default function GlobalDashboard({ context }) {
         </div>
 
         <div className="px-4 py-2 bg-slate-50 border-t border-slate-100 text-[11px] text-slate-400 flex items-center justify-between">
-          <span>Showing {filteredSeals.length} of {recentSeals.length} audited releases</span>
-          <span>Sample population interval: 100% census</span>
+          <span>
+            Showing {filteredSeals.length} of {recentSeals.length} most recent seals
+            {demoExcluded > 0 ? ` • ${demoExcluded} demo seal${demoExcluded === 1 ? '' : 's'} excluded from the population` : ''}
+          </span>
+          <span>
+            {sealedCount > recentSeals.length
+              ? `Window of ${recentSeals.length} of ${sealedCount} audited releases`
+              : 'All audited releases shown'}
+          </span>
         </div>
       </div>
     </div>

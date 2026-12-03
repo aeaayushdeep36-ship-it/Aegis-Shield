@@ -3,10 +3,11 @@
   "version": "1.0.0",
   "description": "Aegis Shield - Cross-Product Segregation of Duties and Cryptographic Tamper Seals",
   "private": true,
+  "type": "module",
   "main": "src/index.js",
   "scripts": {
     "lint": "forge lint",
-    "test": "node --test"
+    "test": "node --import ./test/helpers/register.mjs --test --test-reporter=spec \"test/**/*.test.js\""
   },
   "dependencies": {
     "@forge/api": "^8.5.0",

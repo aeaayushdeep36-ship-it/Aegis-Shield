@@ -15,10 +15,28 @@
  *   - The current user is the reporter/creator (SoD conflict if they try to approve)
  *   - Judges can see the BLOCKED state immediately
  *   - Using "Simulate Independent Approver" shows the SEALED state
+ *
+ * DEMO LABELLING (two independent signals)
+ * -----------------------------------------
+ * Everything this module creates is SANDBOX CONTENT. It lives in a real
+ * tenant, so if it were ever mistaken for a controlled production change it
+ * would inflate the audited population and manufacture assurance that never
+ * existed. Two signals are therefore applied, so that neither one alone has
+ * to hold:
+ *
+ *   1. A VISIBLE marker in the artefact itself — the page title, the page
+ *      body, the issue summary and the issue description all carry a
+ *      "[Demo #NNNN]" tag. This survives a rename of the issue or page.
+ *   2. A REGISTRY entry in the key-value store, recording the issue key as
+ *      demo content. This survives the visible marker being edited away.
+ *
+ * The seal record also persists an `isDemo` flag at seal time, so the
+ * classification survives independently of both.
  */
 
 import { createIssue, createRemoteLink, getFirstProject, getSiteBaseUrl } from './jiraClient.js';
 import { createPage, getFirstSpace } from './confluenceClient.js';
+import { registerDemoArtifact } from '../core/storage.js';
 
 /**
  * seedAuditDemoWorkspace()
@@ -58,8 +76,9 @@ export async function seedAuditDemoWorkspace(passedSiteUrl = null) {
 
     // Step 2: Create the Confluence Deployment Runbook with a unique suffix
     const uniqueSuffix = Math.floor(1000 + Math.random() * 9000);
-    const pageTitle = `Payment Gateway v2.4 Deployment Runbook [Demo #${uniqueSuffix}]`;
-    const runbookBody = buildRunbookStorageBody();
+    const demoTag = `Demo #${uniqueSuffix}`;
+    const pageTitle = `Payment Gateway v2.4 Deployment Runbook [${demoTag}]`;
+    const runbookBody = buildRunbookStorageBody(demoTag);
     const page = await createPage(
       space.id,
       pageTitle,
@@ -68,11 +87,15 @@ export async function seedAuditDemoWorkspace(passedSiteUrl = null) {
 
     const pageId = page.id;
 
-    // Step 3: Create the Jira issue
+    // Step 3: Create the Jira issue. The summary and the description both
+    // carry the demo marker, so the issue cannot be mistaken for a real
+    // change request even if it is renamed.
     const issue = await createIssue(
       project.key,
-      `Deploy Payment Idempotency Hotfix [Demo #${uniqueSuffix}]`,
-      `This change deploys the payment idempotency hotfix (CHG-482) to production.
+      `Deploy Payment Idempotency Hotfix [${demoTag}]`,
+      `[${demoTag}] SANDBOX DEMO CONTENT — this issue was created by the Aegis Shield demo seeder. It is not a controlled production change and must not be counted as audit evidence.
+
+This change deploys the payment idempotency hotfix (CHG-482) to production.
 
 Linked Runbook: ${pageTitle}
 PR: github.com/acme-corp/payment-service/pull/482
@@ -81,6 +104,25 @@ Dual-control Segregation of Duties (SoD) and SHA-256 tamper surveillance are act
     );
 
     const issueKey = issue.key;
+
+    // Step 3b: Register the issue in the demo registry. This is the second,
+    // independent signal: it survives the visible marker being edited away,
+    // and it is what keeps the seal out of the audited population even if
+    // the issue summary is later changed.
+    try {
+      await registerDemoArtifact(issueKey, {
+        pageId,
+        reason: 'aegis-demo-seeder'
+      });
+    } catch (registryErr) {
+      // A registry failure must not abort the demo — the visible marker is
+      // still present, and the seal-time `isDemo` check is a third line of
+      // defence. But it must be logged, because it weakens the guarantee.
+      console.warn(
+        '[Aegis demoSeeder] Could not register the demo artefact:',
+        registryErr?.message
+      );
+    }
 
     // Determine the user-facing site origin dynamically (must NOT be api.atlassian.com)
     let siteOrigin = passedSiteUrl ? passedSiteUrl.replace(/\/+$/, '') : '';
@@ -122,12 +164,14 @@ Dual-control Segregation of Duties (SoD) and SHA-256 tamper surveillance are act
       console.warn('Confluence remote link creation non-fatal error:', linkErr);
     }
 
-    // Step 5: Add a simulated PR link (GitHub-style)
+    // Step 5: Add a simulated PR link (GitHub-style). The link title carries
+    // the demo marker too — a remote link is part of the sealed dependency
+    // set, so a reviewer browsing links must see what it is.
     try {
       await createRemoteLink(
         issueKey,
         'https://github.com/acme-corp/payment-service/pull/482',
-        'PR #482 — Add idempotency key validation to payment gateway',
+        `[${demoTag}] PR #482 — Add idempotency key validation to payment gateway (simulated)`,
         'https://github.com/favicon.ico'
       );
     } catch (prErr) {
@@ -136,11 +180,12 @@ Dual-control Segregation of Duties (SoD) and SHA-256 tamper surveillance are act
 
     return {
       success: true,
-      message: `Demo created! Open issue ${issueKey} in Jira to try Aegis Shield.`,
+      message: `Demo created! Open issue ${issueKey} in Jira to try Aegis Shield. This is sandbox demo content — it is excluded from the audited population and from the SOX ledger.`,
       issueKey,
       issueUrl: fullIssueUrl,
       pageId,
-      pageUrl: fullPageUrl
+      pageUrl: fullPageUrl,
+      isDemo: true
     };
 
   } catch (err) {
@@ -154,19 +199,32 @@ Dual-control Segregation of Duties (SoD) and SHA-256 tamper surveillance are act
 }
 
 /**
- * buildRunbookStorageBody()
+ * buildRunbookStorageBody(demoTag)
  *
  * Returns realistic XHTML storage-format content for the Confluence
  * deployment runbook. This content looks like a real enterprise deployment
  * document, making the demo compelling for judges and auditors.
  *
+ * The body opens with an unmistakable SANDBOX banner. A page whose body
+ * reads like a real runbook is exactly the content most likely to be
+ * mistaken for a controlled change, so the banner sits at the very top,
+ * where nobody can scroll past it.
+ *
+ * The compliance table below describes what Aegis Shield ACTUALLY does:
+ * it evaluates and reports, and the workflow validator blocks a Jira
+ * transition. It does not "enforce" the deployment, and the Forge key-value
+ * store is not an immutable regulated system of record.
+ *
+ * @param {string} demoTag - The demo marker, e.g. "Demo #4821"
  * @returns {string} XHTML storage format
  */
-function buildRunbookStorageBody() {
+function buildRunbookStorageBody(demoTag) {
   return `
+<p><strong>SANDBOX DEMO CONTENT — [${demoTag}].</strong> This page was generated by the Aegis Shield demo seeder to demonstrate the control. It describes no real change, no real environment and no real approval. It is excluded from the audited population and from the SOX ledger.</p>
+<hr/>
 <h1>Payment Gateway v2.4 Deployment Runbook</h1>
 <p><strong>Classification:</strong> SOX-Critical Change | <strong>DORA Risk Level:</strong> High</p>
-<p><strong>Change Ticket:</strong> Deploy Payment Idempotency Hotfix [Aegis Demo]</p>
+<p><strong>Change Ticket:</strong> Deploy Payment Idempotency Hotfix [${demoTag}]</p>
 <p><strong>Target Environment:</strong> Production (AWS us-east-1, eu-west-1)</p>
 <hr/>
 
@@ -177,8 +235,8 @@ at the API gateway layer.</p>
 
 <h2>2. Pre-Deployment Checklist</h2>
 <ul>
-  <li>All unit tests passing in CI (coverage &gt; 90%)</li>
-  <li>Load testing completed — p99 latency &lt; 200ms at 2x peak traffic</li>
+  <li>All unit tests passing in CI (coverage > 90%)</li>
+  <li>Load testing completed — p99 latency < 200ms at 2x peak traffic</li>
   <li>Database migration scripts reviewed and approved by DBA</li>
   <li>Rollback script tested in staging environment</li>
   <li>Change Advisory Board (CAB) approval obtained</li>
@@ -205,14 +263,14 @@ at the API gateway layer.</p>
 
 <h2>5. Compliance Controls</h2>
 <table>
-  <thead><tr><th>Control</th><th>Framework</th><th>Status</th></tr></thead>
+  <thead><tr><th>Control</th><th>Framework</th><th>What Aegis Shield actually does</th></tr></thead>
   <tbody>
-    <tr><td>Four-Eyes Approval (Segregation of Duties)</td><td>SOX 404</td><td>Enforced by Aegis Shield</td></tr>
-    <tr><td>Cryptographic Change Seal</td><td>EU DORA Art 9</td><td>SHA-256 snapshot stored in Forge KVS</td></tr>
-    <tr><td>Tamper-Evident Audit Trail</td><td>FDA 21 CFR 11</td><td>Monitored by Aegis Shield trigger</td></tr>
+    <tr><td>Four-Eyes Approval (Segregation of Duties)</td><td>SOX 404</td><td>Evaluates the proposed approver against the recorded contributor set and reports a verdict. A Jira workflow validator blocks the transition on a conflict, or when the contributor evidence could not be read.</td></tr>
+    <tr><td>Cryptographic Change Seal</td><td>EU DORA Art 9</td><td>Stores a SHA-256 digest of an attested field set in the tenant-scoped Forge key-value store. The store is not an immutable or FIPS-validated repository.</td></tr>
+    <tr><td>Change Monitoring and Alerting</td><td>FDA 21 CFR 11</td><td>A trigger re-reads sealed content on change and records an alert when the digest no longer matches. The trail is an application-maintained record, not a regulated system of record, and it carries no electronic signature.</td></tr>
   </tbody>
 </table>
 
-<p><em>This document is monitored by Aegis Shield. Any post-approval modification will trigger an automatic tamper alert on the linked Jira issue.</em></p>
+<p><em>This document is monitored by Aegis Shield. A post-approval modification is detected by the monitoring trigger and raised as an alert on the linked Jira issue. The trigger reports what it observed; it does not itself prevent the change.</em></p>
   `.trim();
 }

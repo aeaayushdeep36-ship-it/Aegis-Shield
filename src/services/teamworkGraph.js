@@ -14,27 +14,72 @@
  *   3. Missing read:graph:* scopes cause silently empty arrays, not 403s.
  *      Always merge results with Jira/Confluence REST fallbacks.
  *   4. Raw Cypher strings are rejected — use curated GraphQL schema fields only.
+ *   5. A response that is NOT ok, or that carries no `data` at all, is a
+ *      FAILED READ — never a successful read that found nothing.
  */
 
 import api from '@forge/api';
+import { withRetry } from './httpRetry.js';
 
 /**
- * executeGraphQuery(operationName, query, variables)
+ * The Forge execution identity used for graph reads.
+ *
+ * `api.asUser()` runs the query with the requesting user's permissions.
+ * `api.asApp()` runs it with the app's own scopes, which is what a TRIGGER
+ * needs: triggers have no user context, so a trigger-initiated read must
+ * not try to borrow a user identity that does not exist.
+ *
+ * @param {object} [options]
+ * @param {'app'|'user'} [options.as]
+ * @returns {object} An execution identity
+ */
+function client(options = {}) {
+  return options.as === 'app' ? api.asApp() : api.asUser();
+}
+
+/**
+ * executeGraphQuery(operationName, query, variables, options)
  *
  * Shared executor for all Teamwork Graph queries.
  * Handles:
  *   - Named operation enforcement
  *   - Response error inspection
+ *   - HTTP status inspection
+ *   - Retry of transient failures (429 / 5xx)
  *   - Graceful degradation on failure (returns null + partialCoverage flag)
+ *
+ * WHY partialCoverage MATTERS
+ * ---------------------------
+ * The graph is a SUPPLEMENTARY contributor source. When it cannot be read
+ * the REST sources still stand, so the result degrades coverage rather than
+ * becoming indeterminate on its own. But that degradation must be REPORTED.
+ * The previous implementation only looked at `json.errors`; a 403 or 500
+ * whose body happened to parse as JSON without an `errors` array was
+ * reported as `partialCoverage: false` — "we checked and found nobody" —
+ * which is a false clean result.
  *
  * @param {string} operationName - Must match the name in the query string
  * @param {string} query         - GraphQL query string with named operation
  * @param {object} variables     - Query variables
+ * @param {object} [options]
+ * @param {'app'|'user'} [options.as] - Forge execution identity
  * @returns {{ data: object|null, partialCoverage: boolean }}
  */
-async function executeGraphQuery(operationName, query, variables = {}) {
+async function executeGraphQuery(operationName, query, variables = {}, options = {}) {
   try {
-    const res = await api.asUser().requestTeamworkGraph(query, variables, operationName);
+    const res = await withRetry(
+      () => client(options).requestTeamworkGraph(query, variables, operationName),
+      { label: `teamworkGraph:${operationName}` }
+    );
+
+    // RULE: a non-2xx response is a failed read, whatever its body says.
+    if (!res?.ok) {
+      console.warn(
+        `[Aegis Teamwork Graph] ${operationName} returned HTTP ${res?.status ?? 'unknown'}.`
+      );
+      return { data: null, partialCoverage: true };
+    }
+
     const json = await res.json();
 
     // RULE: Inspect errors even on HTTP 200
@@ -44,7 +89,15 @@ async function executeGraphQuery(operationName, query, variables = {}) {
       return { data: json.data || null, partialCoverage: true };
     }
 
-    return { data: json.data || null, partialCoverage: false };
+    // RULE: a 200 with no `data` is a failed read, not an empty result.
+    // "The graph found no contributors" and "the graph did not answer" are
+    // different facts, and only the first one is a clean result.
+    if (json.data === null || json.data === undefined) {
+      console.warn(`[Aegis Teamwork Graph] ${operationName} returned no data payload.`);
+      return { data: null, partialCoverage: true };
+    }
+
+    return { data: json.data, partialCoverage: false };
   } catch (err) {
     // Network error, timeout, or scope missing — degrade gracefully
     console.warn(`[Aegis Teamwork Graph] ${operationName} threw:`, err?.message);
@@ -63,9 +116,11 @@ async function executeGraphQuery(operationName, query, variables = {}) {
  * indicating whether the data is partial (scope gap or graph lag).
  *
  * @param {string} issueKey - e.g. "PAY-42"
+ * @param {object} [options]
+ * @param {'app'|'user'} [options.as] - Forge execution identity
  * @returns {{ users: string[], linkedPageIds: string[], partialCoverage: boolean }}
  */
-export async function getCrossProductContext(issueKey) {
+export async function getCrossProductContext(issueKey, options = {}) {
   // Named operation: aegis_getCrossProductContext matches aegis_ prefix (5 chars) + name (22 chars)
   const query = `
     query aegis_getCrossProductContext($issueKey: String!) {
@@ -92,7 +147,8 @@ export async function getCrossProductContext(issueKey) {
   const { data, partialCoverage } = await executeGraphQuery(
     'aegis_getCrossProductContext',
     query,
-    { issueKey }
+    { issueKey },
+    options
   );
 
   const users = new Set();
@@ -123,9 +179,11 @@ export async function getCrossProductContext(issueKey) {
  * before subtracting contributors.
  *
  * @param {string} teamId - Atlassian team ID (UUID)
+ * @param {object} [options]
+ * @param {'app'|'user'} [options.as] - Forge execution identity
  * @returns {{ members: object[], partialCoverage: boolean }}
  */
-export async function getTeamMembers(teamId) {
+export async function getTeamMembers(teamId, options = {}) {
   const query = `
     query aegis_getTeamMembers($teamId: String!) {
       team(id: $teamId) {
@@ -146,7 +204,8 @@ export async function getTeamMembers(teamId) {
   const { data, partialCoverage } = await executeGraphQuery(
     'aegis_getTeamMembers',
     query,
-    { teamId }
+    { teamId },
+    options
   );
 
   const members = (data?.team?.members?.nodes || [])
@@ -163,9 +222,11 @@ export async function getTeamMembers(teamId) {
  * Used to find the approver pool when no explicit teamId is provided.
  *
  * @param {string} issueKey
+ * @param {object} [options]
+ * @param {'app'|'user'} [options.as] - Forge execution identity
  * @returns {{ teamIds: string[], partialCoverage: boolean }}
  */
-export async function getIssueTeams(issueKey) {
+export async function getIssueTeams(issueKey, options = {}) {
   const query = `
     query aegis_getIssueTeams($issueKey: String!) {
       jira {
@@ -188,7 +249,8 @@ export async function getIssueTeams(issueKey) {
   const { data, partialCoverage } = await executeGraphQuery(
     'aegis_getIssueTeams',
     query,
-    { issueKey }
+    { issueKey },
+    options
   );
 
   const teamsFromAssignee = data?.jira?.issue?.assignee?.teams?.nodes || [];
