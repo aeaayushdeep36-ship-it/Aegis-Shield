@@ -27,7 +27,8 @@
  * is now unconditional and the resolver fails closed.
  */
 
-import Resolver from '@forge/resolver';
+import ResolverImport from '@forge/resolver';
+const Resolver = typeof ResolverImport === 'function' ? ResolverImport : ResolverImport?.default;
 import { evaluateClearance, evaluateTamper, findCleanApprovers } from '../core/sodEngine.js';
 import { buildIssueSnapshot, buildPageEvidence, computeHash, extractPRLinks } from '../core/hasher.js';
 import {
