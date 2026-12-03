@@ -97,6 +97,20 @@ export default function GlobalDashboard({ context }) {
     }
   };
 
+  const handleResetSandbox = async () => {
+    setSeeding(true);
+    setSeedResult(null);
+    try {
+      const result = await invoke('resetDemoAndLegacySeals');
+      setSeedResult(result);
+      await loadMetrics();
+    } catch (err) {
+      setSeedResult({ success: false, message: err?.message });
+    } finally {
+      setSeeding(false);
+    }
+  };
+
   const handleExportJson = async () => {
     setExporting(true);
     setExportError(null);
@@ -425,15 +439,25 @@ export default function GlobalDashboard({ context }) {
               </p>
             </div>
 
-            <button
-              type="button"
-              disabled={seeding}
-              onClick={handleSeedDemo}
-              className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-md font-semibold text-xs transition shadow-sm flex items-center gap-2 whitespace-nowrap self-start md:self-center"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${seeding ? 'animate-spin' : ''}`} />
-              {seeding ? 'Creating Sample Workspace...' : 'Seed Sample Release'}
-            </button>
+            <div className="flex items-center gap-2 self-start md:self-center">
+              <button
+                type="button"
+                disabled={seeding}
+                onClick={handleResetSandbox}
+                className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md font-medium text-xs transition shadow-sm whitespace-nowrap"
+              >
+                Clear Demo / Legacy Records
+              </button>
+              <button
+                type="button"
+                disabled={seeding}
+                onClick={handleSeedDemo}
+                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-md font-semibold text-xs transition shadow-sm flex items-center gap-2 whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${seeding ? 'animate-spin' : ''}`} />
+                {seeding ? 'Creating Sample Workspace...' : 'Seed Sample Release'}
+              </button>
+            </div>
           </div>
 
           {seedResult && (

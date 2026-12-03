@@ -38,6 +38,7 @@ import {
   registerDocWatch,
   getAuditStats,
   listAllSeals,
+  purgeLegacyAndDemoSeals,
   AUDIT_INDEX_CAP
 } from '../core/storage.js';
 import { getIssue, getRemoteLinks, resolveUserProfiles, getSiteBaseUrl } from '../services/jiraClient.js';
@@ -639,6 +640,25 @@ resolver.define('exportAuditReport', async ({ payload, context }) => {
     return await exportAuditPacketAction({ issueKey, spaceId: payload?.spaceId });
   } catch (err) {
     return { error: err?.message, status: 'ERROR' };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// resetDemoAndLegacySeals — Purge demo and pre-v3 unchained legacy seals
+// ---------------------------------------------------------------------------
+
+resolver.define('resetDemoAndLegacySeals', async () => {
+  try {
+    const result = await purgeLegacyAndDemoSeals();
+    return {
+      success: true,
+      ...result,
+      message: `Cleared ${result.removedCount} demo/legacy record(s). Remaining production seals: ${result.remainingCount}.`,
+      status: 'OK'
+    };
+  } catch (err) {
+    console.error('[uiResolver] resetDemoAndLegacySeals error:', err);
+    return { success: false, error: err?.message, status: 'ERROR' };
   }
 });
 

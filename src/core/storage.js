@@ -1444,3 +1444,43 @@ export async function getLatestSealInChain() {
   if (seals.length === 0) return null;
   return seals[seals.length - 1];
 }
+
+/**
+ * purgeLegacyAndDemoSeals()
+ *
+ * Remove pre-v3.0.0 unchained legacy test records and demo seals from KVS so
+ * an evaluation/dev register can be reset cleanly without touching real v3+ seals.
+ *
+ * @returns {Promise<{ removedCount: number, remainingCount: number }>}
+ */
+export async function purgeLegacyAndDemoSeals() {
+  const index = await readAuditIndex();
+  const demoRegistry = await readDemoRegistry();
+  const keptKeys = [];
+  let removedCount = 0;
+
+  for (const key of index) {
+    const seal = await getSeal(key);
+    const isLegacyUnchained = seal && !seal.chain;
+    const isDemo =
+      !seal ||
+      seal.isDemo === true ||
+      seal.sealedBy === 'SIMULATED_APPROVER' ||
+      Object.prototype.hasOwnProperty.call(demoRegistry, key);
+
+    if (isLegacyUnchained || isDemo) {
+      await storage.delete(`seal:${key}`);
+      removedCount += 1;
+    } else {
+      keptKeys.push(key);
+    }
+  }
+
+  await kvsSet('audit-index', keptKeys);
+  await storage.delete('demo-artifacts');
+  if (keptKeys.length === 0) {
+    await storage.delete('audit-chain-head');
+  }
+
+  return { removedCount, remainingCount: keptKeys.length };
+}
