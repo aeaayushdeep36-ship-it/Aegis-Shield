@@ -13,6 +13,7 @@
  *   action-drift        → detectTamperDriftAction (from rovoActions.js)
  *   action-clean        → findCleanApproversAction(from rovoActions.js)
  *   action-export       → exportAuditPacketAction (from rovoActions.js)
+ *   verification-sweep  → verificationSweepHandler (from verificationSweep.js)
  */
 
 export { uiResolverHandler } from './resolvers/uiResolver.js';
@@ -24,3 +25,4 @@ export {
   findCleanApproversAction,
   exportAuditPacketAction
 } from './actions/rovoActions.js';
+export { verificationSweepHandler } from './triggers/verificationSweep.js';

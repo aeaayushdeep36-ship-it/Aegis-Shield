@@ -40,6 +40,17 @@ modules:
         - avi:jira:updated:issue
         - avi:confluence:updated:page
 
+  # Scheduled verification sweep: the event-driven watcher cannot cover a
+  # change the platform never told us about (lost event, uninstalled app,
+  # pre-registration seal). The sweep re-verifies a bounded batch of sealed
+  # issues per run, round-robin, and voids any seal that no longer matches.
+  scheduledTrigger:
+    - key: aegis-verification-sweep
+      function: verification-sweep
+      interval: hour
+      filter:
+        appIsLicensed: true
+
   rovo:agent:
     - key: aegis-compliance-officer
       name: Aegis Compliance Officer
@@ -152,6 +163,8 @@ modules:
       handler: index.findCleanApproversAction
     - key: action-export
       handler: index.exportAuditPacketAction
+    - key: verification-sweep
+      handler: index.verificationSweepHandler
 
 resources:
   - key: sod-ui-resource
@@ -208,3 +221,16 @@ app:
     confluence:
       required: false
   id: ari:cloud:ecosystem::app/2e737949-4e3c-4022-a742-ce3be6897a07
+
+  # Rovo discovery metadata — REQUIRED by the platform when a manifest
+  # declares rovo:skill or rovo:mcp modules (enforced from 5 Jan 2027).
+  # Constraints: tag <= 8 chars, description <= 100 chars, combined
+  # keyword length <= 50 chars.
+  rovo:
+    tag: aegis
+    description: Segregation-of-duties verification with tamper-evident seals
+    keywords:
+      - sod
+      - seal
+      - audit
+      - compliance

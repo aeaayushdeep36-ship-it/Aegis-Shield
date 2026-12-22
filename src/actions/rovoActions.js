@@ -45,7 +45,7 @@
  */
 
 import { evaluateClearance, evaluateTamper, findCleanApprovers } from '../core/sodEngine.js';
-import { getSeal } from '../core/storage.js';
+import { getSeal, computeRegisterMerkleRoot } from '../core/storage.js';
 import { buildAuditReportHtml, createAuditPage, getFirstSpace } from '../services/confluenceClient.js';
 import { getSiteBaseUrl } from '../services/jiraClient.js';
 
@@ -395,8 +395,22 @@ export const exportAuditPacketAction = async (payload) => {
       ...(tamperResult.failedSources || [])
     ];
 
+    // The register-integrity root is RECOMPUTED at export time and never
+    // pinned by the export: the packet states what the register looked like
+    // at this moment, not what an earlier pin claimed. A store failure is
+    // reported as an availability failure, never as an empty register.
+    let registerIntegrity = null;
+    let registerIntegrityError = null;
+    try {
+      registerIntegrity = await computeRegisterMerkleRoot();
+    } catch (err) {
+      registerIntegrityError = err?.message || 'unknown error';
+    }
+
     const reportHtml = buildAuditReportHtml(seal, issueKey, clearanceResult.contributors, {
       tamperStatus,
+      registerIntegrity,
+      registerIntegrityError,
       // The segregation-of-duties verdict is deliberately NOT passed here.
       // The report reads it from the seal record, because the live
       // evaluation it is derived from uses a placeholder candidate.

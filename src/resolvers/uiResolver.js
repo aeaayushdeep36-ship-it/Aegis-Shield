@@ -16,6 +16,10 @@
  *   - seedDemoScenario    → Trigger the 1-click demo seeder
  *   - exportAuditReport   → Publish a Confluence audit packet
  *   - getSoxLedgerExport  → Formal SOX/DORA/FDA audit ledger export
+ *   - getFreezePolicy     → Read the change freeze window policy
+ *   - saveFreezePolicy    → Validate and persist the freeze window policy
+ *   - getApprovalAnomalies→ Behavioural observations over the register
+ *   - getMerkleCheckpoint → Register-integrity root + pinned checkpoint
  *
  * SECURITY POSTURE
  * ----------------
@@ -39,8 +43,16 @@ import {
   getAuditStats,
   listAllSeals,
   purgeLegacyAndDemoSeals,
+  getFreezePolicyRecord,
+  saveFreezePolicyRecord,
+  getMerkleCheckpointRecord,
+  computeRegisterMerkleRoot,
+  refreshMerkleCheckpoint,
+  getSweepState,
   AUDIT_INDEX_CAP
 } from '../core/storage.js';
+import { detectAnomalies } from '../core/anomalies.js';
+import { normaliseFreezeWindows } from '../core/freezePolicy.js';
 import { getIssue, getRemoteLinks, resolveUserProfiles, getSiteBaseUrl } from '../services/jiraClient.js';
 import { getPage } from '../services/confluenceClient.js';
 import { extractLinkedPageIds } from '../core/confluenceLinks.js';
@@ -526,6 +538,12 @@ resolver.define('getAuditMetrics', async () => {
     const signerIds = audited.slice(0, 15).map(s => s.sealedBy).filter(Boolean);
     const profiles = await resolveUserProfiles(signerIds);
 
+    // The scheduled sweep's last run record rides along with the metrics so
+    // the dashboard's coverage card costs no extra round trip. A sweep that
+    // has never run (or whose record is unreadable) reports null — the UI
+    // then says "has not run yet" instead of inventing a last-run time.
+    const sweep = await getSweepState().catch(() => null);
+
     // The pass rate is a MEASUREMENT over the audited population. When
     // the population is empty the honest value is null, not 100% — a 100%
     // pass rate on zero samples is a misleading number to put in front of
@@ -576,6 +594,8 @@ resolver.define('getAuditMetrics', async () => {
       corruptCount: corruptCount ?? 0,
       // How many demo records were kept out of the numbers above.
       demoExcluded: demoSeals.length,
+      // Last scheduled-sweep run record (or null when it has never run).
+      sweep,
       recentSeals: allSeals.slice(0, 15).map(s => ({
         issueKey: s.issueKey,
         summary: s.snapshot?.issue?.summary || s.snapshot?.summary || null,
@@ -607,6 +627,7 @@ resolver.define('getAuditMetrics', async () => {
       unreadableCount: 0,
       corruptCount: 0,
       demoExcluded: 0,
+      sweep: null,
       recentSeals: [],
       status: 'ERROR'
     };
@@ -1108,4 +1129,140 @@ resolver.define('getSoxLedgerExport', async ({ payload, context }) => {
 });
 
 // Export the resolver handler for Forge
+// ---------------------------------------------------------------------------
+// getFreezePolicy / saveFreezePolicy — change freeze window administration
+// ---------------------------------------------------------------------------
+
+/**
+ * Both operations share ONE normalisation implementation
+ * (core/freezePolicy.js) with the workflow validator's gate, so the editor
+ * in the Audit Vault and the validator can never disagree about what a
+ * valid window is. A record the validator would call CORRUPT can never be
+ * written from here: saveFreezePolicy rejects the whole submission.
+ */
+resolver.define('getFreezePolicy', async () => {
+  try {
+    const raw = await getFreezePolicyRecord();
+    const { windows, errors } = normaliseFreezeWindows(raw);
+    return {
+      windows: windows.map((w) => ({ start: w.startISO, end: w.endISO, label: w.label })),
+      errors,
+      status: errors.length > 0 ? 'CORRUPT' : 'OK'
+    };
+  } catch (err) {
+    console.error('[uiResolver] getFreezePolicy error:', err?.message);
+    return { windows: [], errors: [err?.message || 'unknown error'], status: 'ERROR' };
+  }
+});
+
+resolver.define('saveFreezePolicy', async ({ payload }) => {
+  // An absent windows field is a client fault, not an intentional clear:
+  // an accidental undefined must not silently wipe the freeze policy.
+  // Clearing is still possible — send an explicit empty list.
+  if (!Array.isArray(payload?.windows)) {
+    return {
+      status: 'ERROR',
+      errors: ['windows must be a list of freeze windows (send an empty list to clear the policy)'],
+      windows: []
+    };
+  }
+  const { windows, errors } = normaliseFreezeWindows(payload.windows);
+  if (errors.length > 0) {
+    // Refuse the whole submission rather than saving a partial policy:
+    // a freeze list with a hole in it is not a freeze list.
+    return { status: 'ERROR', errors, windows: [] };
+  }
+  try {
+    const stored = windows.map((w) => ({ start: w.startISO, end: w.endISO, label: w.label }));
+    await saveFreezePolicyRecord(stored);
+    return { status: 'OK', errors: [], windows: stored };
+  } catch (err) {
+    console.error('[uiResolver] saveFreezePolicy error:', err?.message);
+    return { status: 'ERROR', errors: [err?.message || 'unknown error'], windows: [] };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// getApprovalAnomalies — behavioural observations over the register
+// ---------------------------------------------------------------------------
+
+/**
+ * Demo artefacts are excluded BEFORE the heuristics run (includeDemo:false),
+ * exactly as the KPI census excludes them: a sandbox approver bursting
+ * across fake seals must not raise a signal about production behaviour.
+ * The result is labelled OBSERVATION by the engine itself — this op adds
+ * no verdict of its own.
+ */
+resolver.define('getApprovalAnomalies', async ({ payload }) => {
+  try {
+    const { seals } = await listAllSeals(AUDIT_CENSUS_LIMIT, 0, { includeDemo: false });
+    const result = detectAnomalies(seals, { thresholds: payload?.thresholds });
+    return { ...result, status: 'OK' };
+  } catch (err) {
+    console.error('[uiResolver] getApprovalAnomalies error:', err?.message);
+    return {
+      anomalies: [],
+      populationCount: 0,
+      unattributedCount: 0,
+      thresholds: {},
+      interpretation: 'OBSERVATION',
+      status: 'ERROR',
+      error: err?.message
+    };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// getMerkleCheckpoint — register-integrity root and its pinned checkpoint
+// ---------------------------------------------------------------------------
+
+/**
+ * The root is recomputed from the CURRENT register on every call; the
+ * pinned checkpoint is a separate, older record. `matchesStored` therefore
+ * answers "has the register changed since the pin?" — a pin that always
+ * "matches" itself would be decoration.
+ *
+ * payload.pin === true records the fresh root as the new pin (an explicit
+ * administrator action). Nothing in the background re-pins: a moved root
+ * must always mean the register moved.
+ */
+resolver.define('getMerkleCheckpoint', async ({ payload }) => {
+  try {
+    const fresh = await computeRegisterMerkleRoot();
+
+    if (payload?.pin === true && fresh) {
+      const record = await refreshMerkleCheckpoint();
+      return {
+        checkpoint: record,
+        freshRoot: fresh.root,
+        freshLeafCount: fresh.leafCount,
+        matchesStored: true,
+        pinned: true,
+        status: 'OK'
+      };
+    }
+
+    const stored = await getMerkleCheckpointRecord();
+    return {
+      checkpoint: stored,
+      freshRoot: fresh ? fresh.root : null,
+      freshLeafCount: fresh ? fresh.leafCount : 0,
+      matchesStored: Boolean(stored && fresh && stored.root === fresh.root),
+      pinned: false,
+      status: 'OK'
+    };
+  } catch (err) {
+    console.error('[uiResolver] getMerkleCheckpoint error:', err?.message);
+    return {
+      checkpoint: null,
+      freshRoot: null,
+      freshLeafCount: 0,
+      matchesStored: false,
+      pinned: false,
+      status: 'ERROR',
+      error: err?.message
+    };
+  }
+});
+
 export const uiResolverHandler = resolver.getDefinitions();

@@ -77,6 +77,7 @@
 
 import { createHash } from 'crypto';
 import { kvs as storage } from '@forge/kvs';
+import { computeMerkleRoot } from './merkle.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1483,4 +1484,153 @@ export async function purgeLegacyAndDemoSeals() {
   }
 
   return { removedCount, remainingCount: keptKeys.length };
+}
+
+// ---------------------------------------------------------------------------
+// Change freeze policy  —  policy:freeze
+// ---------------------------------------------------------------------------
+
+/**
+ * KVS key holding the configured change freeze windows.
+ *
+ * The record is a plain array of window objects. Semantics (validation,
+ * boundary rules, corrupt-record handling) live in core/freezePolicy.js so
+ * the validator and the resolver share ONE implementation; this module only
+ * stores and reads bytes, exactly as it does for seals.
+ */
+export const FREEZE_POLICY_KEY = 'policy:freeze';
+
+/**
+ * getFreezePolicyRecord()
+ *
+ * Read the raw freeze policy record. Returns undefined when no policy has
+ * ever been configured (a legitimate state: no freeze in effect). Throws on
+ * KVS failure so callers can distinguish "no policy" from "store is down".
+ *
+ * @returns {Promise<any>}
+ */
+export async function getFreezePolicyRecord() {
+  return kvsGet(FREEZE_POLICY_KEY);
+}
+
+/**
+ * saveFreezePolicyRecord(windows)
+ *
+ * Persist a validated window list. Shape is checked here (it is an array);
+ * entry semantics are checked by freezePolicy.normaliseFreezeWindows BEFORE
+ * this is called, so a corrupt record can never be written from the UI.
+ *
+ * @param {object[]} windows
+ * @returns {Promise<void>}
+ */
+export async function saveFreezePolicyRecord(windows) {
+  if (!Array.isArray(windows)) {
+    throw new Error('saveFreezePolicyRecord expects an array of freeze windows');
+  }
+  await kvsSet(FREEZE_POLICY_KEY, windows);
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled sweep state  —  sweep:last
+// ---------------------------------------------------------------------------
+
+/**
+ * KVS key holding the last scheduled-sweep run record:
+ *   { cursor, lastRunAt, verified, indeterminate, tampered, failed, population }
+ *
+ * The cursor makes the sweep round-robin across the register so every sealed
+ * issue is revisited within a bounded number of runs instead of the same
+ * head-of-index issues being checked forever.
+ */
+export const SWEEP_STATE_KEY = 'sweep:last';
+
+/**
+ * getSweepState() — last sweep run record, or null when none has run.
+ * @returns {Promise<object|null>}
+ */
+export async function getSweepState() {
+  const value = await kvsGet(SWEEP_STATE_KEY);
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+/**
+ * saveSweepState(state) — persist a sweep run record.
+ * @param {object} state
+ * @returns {Promise<void>}
+ */
+export async function saveSweepState(state) {
+  await kvsSet(SWEEP_STATE_KEY, state);
+}
+
+// ---------------------------------------------------------------------------
+// Merkle checkpoint  —  chain:merkle
+// ---------------------------------------------------------------------------
+
+/**
+ * KVS key holding the pinned Merkle checkpoint record:
+ *   { root, leafCount, computedAt }
+ *
+ * A checkpoint is a PINNING event: it records the register-integrity root at
+ * the moment an administrator (or an export) chose to freeze it for
+ * comparison. It is never rewritten by a background job, so "the root moved"
+ * always means the register changed after the pin.
+ */
+export const MERKLE_CHECKPOINT_KEY = 'chain:merkle';
+
+/**
+ * getMerkleCheckpointRecord() — pinned checkpoint, or null when none pinned.
+ * @returns {Promise<object|null>}
+ */
+export async function getMerkleCheckpointRecord() {
+  const value = await kvsGet(MERKLE_CHECKPOINT_KEY);
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+/**
+ * saveMerkleCheckpointRecord(record) — pin a checkpoint and return it.
+ * @param {object} record
+ * @returns {Promise<object>}
+ */
+export async function saveMerkleCheckpointRecord(record) {
+  await kvsSet(MERKLE_CHECKPOINT_KEY, record);
+  return record;
+}
+
+/**
+ * computeRegisterMerkleRoot()
+ *
+ * Recompute the Merkle root over the CURRENT chained register without
+ * writing anything. Leaves are the seals' chain hashes in chronological
+ * (seq-ascending) order — the same order verifyChain walks.
+ *
+ * Returns null when the register holds no chained seals: a root over an
+ * empty population would be a meaningless "proof", so callers must disclose
+ * the empty case rather than quote a digest.
+ *
+ * @returns {Promise<{root: string, leafCount: number}|null>}
+ */
+export async function computeRegisterMerkleRoot() {
+  const seals = await listSealsByChain();
+  const leaves = seals
+    .map((seal) => (seal.chain ? seal.chain.hash : null))
+    .filter((hash) => typeof hash === 'string' && /^[0-9a-f]{64}$/i.test(hash));
+  const root = computeMerkleRoot(leaves);
+  if (root === null) return null;
+  return { root, leafCount: leaves.length };
+}
+
+/**
+ * refreshMerkleCheckpoint()
+ *
+ * Recompute the root and PIN it as a new checkpoint record. Returns null
+ * when the register holds no chained seals (nothing to pin).
+ *
+ * @returns {Promise<{root: string, leafCount: number, computedAt: string}|null>}
+ */
+export async function refreshMerkleCheckpoint() {
+  const fresh = await computeRegisterMerkleRoot();
+  if (!fresh) return null;
+  const record = { ...fresh, computedAt: new Date().toISOString() };
+  await saveMerkleCheckpointRecord(record);
+  return record;
 }

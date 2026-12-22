@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { workflowValidatorHandler } from '../src/validators/sodWorkflowValidator.js';
 import { __reset as resetApi, __on as onApi, __response as response } from './helpers/forge-api.mjs';
-import { __reset as resetKvs, __store as kvsStore } from './helpers/forge-kvs.mjs';
+import { __reset as resetKvs, __store as kvsStore, __failKey as failKey } from './helpers/forge-kvs.mjs';
 import { makeIssue, makePage, makeComment, makeRemoteLink, makeSeal, withLinkedPages } from './helpers/fixtures.mjs';
 import { computeHash, buildIssueSnapshot, buildPageEvidence, extractPRLinks } from '../src/core/hasher.js';
 import { extractLinkedPageIds } from '../src/core/confluenceLinks.js';
@@ -301,4 +301,77 @@ test('workflow validator never throws, whatever the payload contains', async () 
     assert.equal(result.result, false);
     assert.ok(typeof result.errorMessage === 'string' && result.errorMessage.length > 0);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Gate 2 — change freeze window
+// ---------------------------------------------------------------------------
+
+test('workflow validator blocks a transition inside an active freeze window', async () => {
+  setupEnv();
+  const now = Date.now();
+  kvsStore.set('policy:freeze', [{
+    start: new Date(now - 3_600_000).toISOString(),
+    end: new Date(now + 3_600_000).toISOString(),
+    label: 'Month-end close'
+  }]);
+
+  const result = await workflowValidatorHandler(PAYLOAD);
+  assert.equal(result.result, false);
+  assert.match(result.errorMessage, /Change Freeze Window Active/i);
+  assert.match(result.errorMessage, /Month-end close/);
+  // A freeze block must not be mistaken for a compliance violation.
+  assert.doesNotMatch(result.errorMessage, /Segregation of Duties Violation/i);
+  assert.doesNotMatch(result.errorMessage, /could not be completed/i);
+});
+
+test('workflow validator allows a transition when the freeze window has expired', async () => {
+  setupEnv();
+  const now = Date.now();
+  kvsStore.set('policy:freeze', [{
+    start: new Date(now - 7_200_000).toISOString(),
+    end: new Date(now - 3_600_000).toISOString(),
+    label: 'Last month'
+  }]);
+
+  const result = await workflowValidatorHandler(PAYLOAD);
+  assert.equal(result.result, true);
+});
+
+test('workflow validator allows a transition before a future freeze window opens', async () => {
+  setupEnv();
+  const now = Date.now();
+  kvsStore.set('policy:freeze', [{
+    start: new Date(now + 3_600_000).toISOString(),
+    end: new Date(now + 7_200_000).toISOString(),
+    label: 'Next month'
+  }]);
+
+  const result = await workflowValidatorHandler(PAYLOAD);
+  assert.equal(result.result, true);
+});
+
+test('workflow validator fails closed on a corrupt freeze policy record', async () => {
+  setupEnv();
+  kvsStore.set('policy:freeze', 'not-a-list');
+
+  const result = await workflowValidatorHandler(PAYLOAD);
+  assert.equal(result.result, false);
+  assert.match(result.errorMessage, /freeze policy record could not be read/i);
+  assert.match(result.errorMessage, /could not be completed/i);
+});
+
+test('workflow validator fails closed when the freeze policy cannot be read', async () => {
+  setupEnv();
+  kvsStore.set('policy:freeze', [{
+    start: new Date(Date.now() - 3_600_000).toISOString(),
+    end: new Date(Date.now() + 3_600_000).toISOString()
+  }]);
+  // Make the policy record unreadable: the gate must not wave the
+  // transition through because it could not check the calendar.
+  failKey('policy:freeze');
+
+  const result = await workflowValidatorHandler(PAYLOAD);
+  assert.equal(result.result, false);
+  assert.match(result.errorMessage, /could not be completed/i);
 });

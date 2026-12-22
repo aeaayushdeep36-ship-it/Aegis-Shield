@@ -4,14 +4,17 @@
  * This module implements the jira:workflowValidator Forge module handler.
  * It is invoked by Jira BEFORE allowing a workflow transition (e.g. "In Review" → "Done").
  *
- * It performs three hard gates:
+ * It performs four hard gates:
  *   1. Integrity Gate — If the issue has been sealed, its current SHA-256
  *      hash must match the stored sealed hash. Any post-seal modification blocks
  *      the transition until the tamper is investigated.
- *   2. Coverage Gate — The clearance evaluation must have been able to read
+ *   2. Change Freeze Gate — If a configured freeze window is active at the
+ *      moment of the transition, the transition is blocked. A freeze is a
+ *      POLICY block, not a compliance finding, and says exactly that.
+ *   3. Coverage Gate — The clearance evaluation must have been able to read
  *      every authoritative source. An incomplete evaluation means we cannot
  *      assert the approver is independent, so the transition is blocked.
- *   3. SoD Clearance Gate — The person clicking "Transition" must not be a
+ *   4. SoD Clearance Gate — The person clicking "Transition" must not be a
  *      contributor to this issue's Jira fields, Confluence specs, or linked PRs.
  *
  * Return values:
@@ -37,6 +40,7 @@
  */
 
 import { evaluateClearance, evaluateTamper } from '../core/sodEngine.js';
+import { evaluateFreezeGate, buildFreezeBlockMessage } from '../core/freezePolicy.js';
 
 /**
  * Build the "we could not evaluate" block message.
@@ -115,7 +119,30 @@ Live Hash:    ${tamperResult.liveHash?.slice(0, 32)}...`
       };
     }
 
-    // ---- Gate 2: The integrity check must have been conclusive ----
+    // ---- Gate 2: Change freeze window ----
+    // A configured freeze window blocks transitions while it is active. A
+    // corrupt policy record is a control-availability failure and fails closed
+    // like every other unreadable input: Aegis will not evaluate transitions
+    // against a policy it cannot understand, and the operator is told to
+    // repair it. No policy at all is a legitimate state (not frozen).
+    const freezeGate = await evaluateFreezeGate(Date.now());
+    if (freezeGate.status === 'CORRUPT') {
+      console.warn(
+        `[Aegis Validator] Freeze policy record is corrupt: ${freezeGate.errors.join(' ')}`
+      );
+      return {
+        result: false,
+        errorMessage: buildEvaluationFailureMessage(
+          issueKey,
+          `The change freeze policy record could not be read (${freezeGate.errors[0]}). Aegis Shield will not evaluate transitions against a policy it cannot understand.`
+        )
+      };
+    }
+    if (freezeGate.frozen) {
+      return { result: false, errorMessage: buildFreezeBlockMessage(issueKey, freezeGate.window) };
+    }
+
+    // ---- Gate 3: The integrity check must have been conclusive ----
     // An INDETERMINATE result means Aegis could not read every source it
     // needs to re-verify the seal. That is not proof of tampering, but it is
     // also not proof of integrity, so the transition must not proceed.
@@ -130,7 +157,7 @@ Live Hash:    ${tamperResult.liveHash?.slice(0, 32)}...`
       };
     }
 
-    // ---- Gate 3: Check Segregation of Duties clearance ----
+    // ---- Gate 4: Check Segregation of Duties clearance ----
     const clearanceResult = await evaluateClearance(issueKey, actorId);
 
     if (!clearanceResult.cleared) {

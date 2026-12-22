@@ -12,7 +12,11 @@ import {
   FlaskConical,
   ChevronDown,
   ChevronUp,
-  TriangleAlert
+  TriangleAlert,
+  Clock,
+  CalendarClock,
+  Activity,
+  Network
 } from 'lucide-react';
 import StatusBadge from './StatusBadge';
 import { downloadJsonFile } from '../lib/browser';
@@ -24,6 +28,14 @@ import {
   openConfluencePage
 } from '../lib/urls';
 
+/** Human labels for the four behavioural signals the engine can raise. */
+const ANOMALY_SIGNAL_LABELS = {
+  approver_burst: 'Approval burst',
+  off_hours_approvals: 'Out-of-hours approvals',
+  approver_tamper_rate: 'High tamper rate',
+  issue_reseal_churn: 'Re-seal churn'
+};
+
 export default function GlobalDashboard({ context }) {
   const [loading, setLoading] = useState(true);
   const [metrics, setMetrics] = useState(null);
@@ -33,6 +45,16 @@ export default function GlobalDashboard({ context }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState(null);
+  // Control-plane panels: freeze policy editor, behavioural observations,
+  // register-integrity checkpoint. Each keeps its own error state so one
+  // failing surface never blanks the others.
+  const [freeze, setFreeze] = useState(null);
+  const [freezeWindows, setFreezeWindows] = useState([]);
+  const [freezeDraft, setFreezeDraft] = useState({ start: '', end: '', label: '' });
+  const [savingFreeze, setSavingFreeze] = useState(false);
+  const [anomalies, setAnomalies] = useState(null);
+  const [merkle, setMerkle] = useState(null);
+  const [pinning, setPinning] = useState(false);
 
   const siteOrigin = (context?.siteUrl && !context.siteUrl.includes('api.atlassian.com'))
     ? context.siteUrl.replace(/\/+$/, '')
@@ -55,7 +77,70 @@ export default function GlobalDashboard({ context }) {
 
   useEffect(() => {
     loadMetrics();
+    loadControlPlane();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const loadControlPlane = async () => {
+    try {
+      const policy = await invoke('getFreezePolicy');
+      setFreeze(policy);
+      setFreezeWindows(Array.isArray(policy?.windows) ? policy.windows : []);
+    } catch (err) {
+      setFreeze({ windows: [], errors: [err?.message || 'unknown error'], status: 'ERROR' });
+    }
+    try {
+      setAnomalies(await invoke('getApprovalAnomalies'));
+    } catch (err) {
+      setAnomalies({ anomalies: [], populationCount: 0, interpretation: 'OBSERVATION', status: 'ERROR' });
+    }
+    try {
+      setMerkle(await invoke('getMerkleCheckpoint'));
+    } catch (err) {
+      setMerkle({ status: 'ERROR', error: err?.message, checkpoint: null, freshRoot: null, freshLeafCount: 0, matchesStored: false });
+    }
+  };
+
+  const handleAddFreezeWindow = () => {
+    if (!freezeDraft.start || !freezeDraft.end) return;
+    const start = new Date(freezeDraft.start);
+    const end = new Date(freezeDraft.end);
+    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || start >= end) return;
+    setFreezeWindows((prev) => [
+      ...prev,
+      { start: start.toISOString(), end: end.toISOString(), label: freezeDraft.label.trim() || null }
+    ]);
+    setFreezeDraft({ start: '', end: '', label: '' });
+  };
+
+  const handleSaveFreeze = async () => {
+    setSavingFreeze(true);
+    try {
+      const res = await invoke('saveFreezePolicy', { windows: freezeWindows });
+      if (res?.status === 'OK') {
+        setFreeze({ windows: res.windows, errors: [], status: 'OK' });
+        setFreezeWindows(res.windows);
+      } else {
+        setFreeze((prev) => ({ ...(prev || {}), status: 'ERROR', errors: res?.errors || ['save failed'] }));
+      }
+    } catch (err) {
+      setFreeze((prev) => ({ ...(prev || {}), status: 'ERROR', errors: [err?.message || 'unknown error'] }));
+    } finally {
+      setSavingFreeze(false);
+    }
+  };
+
+  const handlePinMerkle = async () => {
+    setPinning(true);
+    try {
+      await invoke('getMerkleCheckpoint', { pin: true });
+      setMerkle(await invoke('getMerkleCheckpoint'));
+    } catch (err) {
+      console.error('Failed to pin Merkle checkpoint:', err?.message);
+    } finally {
+      setPinning(false);
+    }
+  };
 
   const openIssueUrl = (issueKey, explicitUrl = null) => {
     // URLs are validated before navigation — a resolver-supplied value must
@@ -184,6 +269,19 @@ export default function GlobalDashboard({ context }) {
   const unreadableCount = metrics?.unreadableCount ?? 0;
   const corruptCount = metrics?.corruptCount ?? 0;
   const recentSeals = metrics?.recentSeals || [];
+
+  // ---- Control-plane derived values ----
+  // The sweep record rides on the metrics payload; null means it has never
+  // run and the panel says so instead of inventing a last-run time.
+  const sweep = metrics?.sweep ?? null;
+  // The ACTIVE badge reflects the SAVED policy, never the unsaved draft:
+  // showing a draft window as live would misrepresent what blocks transitions.
+  const nowMs = Date.now();
+  const activeFreeze = (freeze?.windows || []).find((w) => {
+    const start = new Date(w.start).getTime();
+    const end = new Date(w.end).getTime();
+    return Number.isFinite(start) && Number.isFinite(end) && start <= nowMs && nowMs < end;
+  }) || null;
 
   const filteredSeals = recentSeals.filter(s =>
     (s.issueKey || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -421,6 +519,271 @@ export default function GlobalDashboard({ context }) {
               : 'Activates on the first seal'}
           </div>
         </div>
+      </div>
+
+      {/* ---- Control plane ----
+          Four surfaces added with the Tier-A expansion. Each one states what
+          it could NOT measure rather than defaulting to a reassuring zero. */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Scheduled verification sweep — the blind-spot closer */}
+        <div className="bg-white border border-slate-200 rounded-lg p-4 shadow-sm space-y-2">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Clock className="w-4 h-4 text-slate-500" />
+              <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wider">
+                Scheduled Verification Sweep
+              </h3>
+            </div>
+            <span className="text-[10px] font-mono text-slate-400">hourly · round-robin</span>
+          </div>
+          {!sweep ? (
+            <p className="text-xs text-slate-500 leading-relaxed">
+              The hourly sweep has not run yet in this environment. It re-verifies a bounded batch of sealed
+              issues per run and voids any seal whose live state no longer matches — the safety net for changes
+              the event-driven watcher was never told about.
+            </p>
+          ) : (
+            <div className="space-y-1.5">
+              <div className="text-xs text-slate-600">
+                Last run: <span className="font-mono">{formatDateTime(sweep.lastRunAt)}</span>
+              </div>
+              <div className="flex flex-wrap gap-3 text-[11px] font-mono">
+                <span className="text-emerald-700">verified {sweep.verified ?? 0}</span>
+                <span className="text-amber-700">indeterminate {sweep.indeterminate ?? 0}</span>
+                <span className="text-rose-700">voided {sweep.tampered ?? 0}</span>
+                <span className="text-slate-500">failed {sweep.failed ?? 0}</span>
+                <span className="text-slate-400">population {sweep.population ?? 0}</span>
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Counters describe what the last run DID over its batch; the rest of the register is due on later
+                runs. An indeterminate entry is a coverage gap, not a finding.
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* Register integrity checkpoint — the Merkle root */}
+        <div className="bg-white border border-slate-200 rounded-lg p-4 shadow-sm space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Network className="w-4 h-4 text-slate-500 shrink-0" />
+              <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wider">
+                Register Integrity Checkpoint
+              </h3>
+            </div>
+            <button
+              type="button"
+              disabled={pinning || !merkle?.freshRoot}
+              onClick={handlePinMerkle}
+              className="px-2.5 py-1 bg-white border border-slate-200 rounded-md text-[10px] font-medium text-slate-700 hover:bg-slate-50 transition shadow-sm disabled:opacity-50 whitespace-nowrap"
+            >
+              {pinning ? 'Pinning...' : 'Pin current root'}
+            </button>
+          </div>
+          {merkle?.status === 'ERROR' ? (
+            <p className="text-xs text-rose-700 leading-relaxed">
+              The checkpoint could not be computed ({merkle?.error}). This is an availability failure, not a
+              finding about the register.
+            </p>
+          ) : !merkle?.freshRoot ? (
+            <p className="text-xs text-slate-500 leading-relaxed">
+              The register holds no chained seal records, so no root is reported.
+            </p>
+          ) : (
+            <>
+              <div className="text-[10px] font-mono text-slate-600 break-all">{merkle.freshRoot}</div>
+              <div className="text-[11px] font-mono text-slate-500">
+                leaves {merkle.freshLeafCount} ·{' '}
+                {merkle.checkpoint ? (
+                  merkle.matchesStored ? (
+                    <span className="text-emerald-700">matches pinned checkpoint</span>
+                  ) : (
+                    <span className="text-amber-700">register changed since pin</span>
+                  )
+                ) : (
+                  <span className="text-slate-500">never pinned</span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                The root covers the chained leaves of the retained register window only. It is a digest for
+                comparison, not a signature: recompute it from the register and compare.
+              </p>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Change freeze windows — policy editor */}
+      <div className="bg-white border border-slate-200 rounded-lg p-4 shadow-sm space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <CalendarClock className="w-4 h-4 text-slate-500" />
+            <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wider">
+              Change Freeze Windows
+            </h3>
+          </div>
+          {activeFreeze && (
+            <span className="px-2 py-0.5 rounded bg-rose-50 border border-rose-200 text-[10px] font-semibold text-rose-800 uppercase tracking-wide">
+              Active now
+            </span>
+          )}
+        </div>
+
+        {freeze?.status === 'CORRUPT' && (
+          <div
+            role="status"
+            className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
+          >
+            <span className="font-semibold">Stored freeze policy is corrupt.</span>{' '}
+            {(freeze.errors || []).join(' ')} Transitions stay blocked until an administrator repairs it —
+            a control that cannot read its own policy does not wave changes through.
+          </div>
+        )}
+        {freeze?.status === 'ERROR' && (
+          <div
+            role="status"
+            className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-rose-900"
+          >
+            {(freeze.errors || []).join(' ')}
+          </div>
+        )}
+
+        {freezeWindows.length === 0 ? (
+          <p className="text-xs text-slate-500">No freeze windows configured. Transitions are never blocked by policy.</p>
+        ) : (
+          <ul className="divide-y divide-slate-100">
+            {freezeWindows.map((w, i) => (
+              <li key={`${w.start}-${i}`} className="py-1.5 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-xs text-slate-700 font-medium">
+                    {w.label || '(unlabelled window)'}
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-400">
+                    {formatDateTime(w.start)} → {formatDateTime(w.end)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFreezeWindows((prev) => prev.filter((_, idx) => idx !== i))}
+                  className="px-2 py-0.5 text-[10px] font-medium text-rose-700 border border-rose-200 rounded hover:bg-rose-50 transition whitespace-nowrap"
+                >
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        <div className="flex flex-col sm:flex-row gap-2 sm:items-end pt-1 border-t border-slate-100">
+          <label className="flex-1 text-[10px] text-slate-500 font-medium space-y-1">
+            <span>Start</span>
+            <input
+              type="datetime-local"
+              value={freezeDraft.start}
+              onChange={(e) => setFreezeDraft((d) => ({ ...d, start: e.target.value }))}
+              className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-1 focus:ring-slate-400"
+            />
+          </label>
+          <label className="flex-1 text-[10px] text-slate-500 font-medium space-y-1">
+            <span>End (exclusive)</span>
+            <input
+              type="datetime-local"
+              value={freezeDraft.end}
+              onChange={(e) => setFreezeDraft((d) => ({ ...d, end: e.target.value }))}
+              className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-1 focus:ring-slate-400"
+            />
+          </label>
+          <label className="flex-1 text-[10px] text-slate-500 font-medium space-y-1">
+            <span>Label (optional)</span>
+            <input
+              type="text"
+              value={freezeDraft.label}
+              onChange={(e) => setFreezeDraft((d) => ({ ...d, label: e.target.value }))}
+              placeholder="Month-end close"
+              className="w-full px-2 py-1 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-1 focus:ring-slate-400"
+            />
+          </label>
+          <button
+            type="button"
+            onClick={handleAddFreezeWindow}
+            className="px-3 py-1.5 bg-white border border-slate-200 rounded-md text-[11px] font-medium text-slate-700 hover:bg-slate-50 transition shadow-sm whitespace-nowrap"
+          >
+            Add window
+          </button>
+          <button
+            type="button"
+            disabled={savingFreeze}
+            onClick={handleSaveFreeze}
+            className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-md text-[11px] font-semibold transition shadow-sm disabled:opacity-50 whitespace-nowrap"
+          >
+            {savingFreeze ? 'Saving...' : 'Save policy'}
+          </button>
+        </div>
+        <p className="text-[11px] text-slate-400 leading-relaxed">
+          Windows are half-open: a transition is blocked from <span className="font-mono">start</span> up to
+          (not including) <span className="font-mono">end</span>, in your local time. While any window is
+          active the workflow validator blocks transitions tenant-wide — a policy block, not a compliance
+          finding.
+        </p>
+      </div>
+
+      {/* Approval behaviour observations */}
+      <div className="bg-white border border-slate-200 rounded-lg p-4 shadow-sm space-y-2">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Activity className="w-4 h-4 text-slate-500" />
+            <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wider">
+              Approval Behaviour Observations
+            </h3>
+          </div>
+          <span className="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-semibold text-indigo-800 uppercase tracking-wide">
+            Observation — not a verdict
+          </span>
+        </div>
+        {anomalies?.status === 'ERROR' ? (
+          <p className="text-xs text-rose-700">
+            The observation pass could not be computed ({anomalies?.error}).
+          </p>
+        ) : (anomalies?.anomalies || []).length === 0 ? (
+          <p className="text-xs text-slate-500 leading-relaxed">
+            No behavioural signals in the audited population ({anomalies?.populationCount ?? 0} seals examined).
+            Demo artefacts are excluded from this pass, exactly as they are from the KPI census.
+          </p>
+        ) : (
+          <ul className="divide-y divide-slate-100">
+            {(anomalies.anomalies || []).map((a, i) => (
+              <li key={i} className="py-2 flex items-start gap-3">
+                <span className="mt-0.5 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] font-semibold text-amber-800 uppercase tracking-wide whitespace-nowrap">
+                  {ANOMALY_SIGNAL_LABELS[a.signal] || a.signal}
+                </span>
+                <div className="min-w-0">
+                  <div className="text-xs text-slate-700 leading-relaxed">{a.detail}</div>
+                  {(a.evidenceKeys || []).length > 0 && (
+                    <div className="mt-1 flex flex-wrap gap-1.5">
+                      {a.evidenceKeys.slice(0, 8).map((k) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => openIssueUrl(k)}
+                          className="text-[10px] font-mono text-indigo-700 underline hover:text-indigo-900"
+                        >
+                          {k}
+                        </button>
+                      ))}
+                      {a.evidenceKeys.length > 8 && (
+                        <span className="text-[10px] text-slate-400">+{a.evidenceKeys.length - 8} more</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="text-[11px] text-slate-400 leading-relaxed">
+          Observations only: heuristic patterns over the recorded register. No signal here blocks anything or
+          accuses anyone — the evidence keys above are what a reviewer should look at.
+        </p>
       </div>
 
       {/* Collapsible Sandbox Demo Utility */}
